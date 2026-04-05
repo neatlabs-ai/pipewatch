@@ -1,0 +1,6 @@
+# PIPEWATCH v3.0 — CI/CD Supply Chain Auditor
+# NEATLABS · Security 360, LLC
+# pip install -r requirements.txt
+
+customtkinter>=5.2.0
+openai==0.28
