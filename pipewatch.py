@@ -325,43 +325,191 @@ def download_github_repo(owner, repo, token=None, log_cb=None):
     return scan_root, tmp
 
 # ─────────────────────────────────────────────────────────────────
+# FALSE-POSITIVE SUPPRESSION CONSTANTS
+# ─────────────────────────────────────────────────────────────────
+
+# Placeholder / example values that are never real secrets
+PLACEHOLDER_VALUES = {
+    "your_key_here","your_api_key","your_secret","your_token","your_password",
+    "changeme","change_me","change-me","password","secret","example","placeholder",
+    "xxxxxxxxxxxx","xxxxxxxx","xxx","yyy","zzz","abc123","test123","dummy",
+    "insert_key_here","enter_your_key","<your_key>","<api_key>","<secret>",
+    "<token>","<password>","[your_key]","[api_key]","[token]","[secret]",
+    "abcdefghijklmnop","1234567890123456","0000000000000000",
+    "none","null","n/a","na","undefined","empty","blank","todo","fixme","tbd",
+    "my_api_key","my_secret_key","my_token","some_secret","some_key",
+    "api_key_here","secret_key_here","token_here","key_here",
+    "sk-xxxxxxxxxxxxxxxxxxxx","sk-placeholder","ghp_xxxxxxxxxxxxxxxxxxxx",
+}
+
+# Patterns indicating a value is sourced from environment (not hardcoded)
+ENV_SOURCE_PATTERNS = [
+    r"os\.environ(?:\.get)?\s*[\[\(]",
+    r"os\.getenv\s*\(",
+    r"process\.env\.",
+    r"\$\{\s*(?:env\.|secrets\.|vars\.)?[A-Z_]+\s*\}",
+    r"\$\([A-Z_]+\)",
+    r"getenv\s*\(",
+    r"env\[[\'\"]",
+    r"ENV\[[\'\"]",
+    r"System\.getenv\s*\(",
+    r"config\[[\'\"]",
+    r"settings\.",
+    r"vault\.",
+    r"secrets\.",
+]
+
+# Test/example path indicators — reduce severity, never suppress entirely
+TEST_PATH_INDICATORS = {
+    "/test/", "/tests/", "/spec/", "/specs/", "/__tests__/",
+    "/fixtures/", "/fixture/", "/mocks/", "/mock/",
+    "/examples/", "/example/", "/demo/", "/demos/",
+    "/sample/", "/samples/", "/stub/", "/stubs/",
+    "test_", "_test.", ".test.", ".spec.", "_spec.",
+    "/testdata/", "/test-data/",
+}
+
+# Example/template file names — downgrade severity
+EXAMPLE_FILE_NAMES = {
+    ".env.example", ".env.sample", ".env.template", ".env.local.example",
+    "config.example.yml", "config.sample.yml", "config.example.json",
+    "docker-compose.example.yml", "settings.example.py",
+}
+
+# Base64 is only suspicious when combined with network/exec context nearby
+BASE64_DANGER_CONTEXT = [
+    r"curl\s", r"wget\s", r"nc\s", r"/dev/tcp", r"eval\s*\(",
+    r"exec\s*\(", r"python\s+-c", r"bash\s+-c", r"sh\s+-c",
+    r"\|\s*bash", r"\|\s*sh", r"\|\s*python",
+]
+
+# chmod +x is only suspicious on files in specific locations
+CHMOD_DANGEROUS_TARGETS = [
+    r"/tmp/", r"/var/tmp/", r"\.\/[a-z]+\.(sh|py|rb|pl)\b",
+    r"/dev/shm/", r"\$TMPDIR",
+]
+
+IGNOREFILE = ".pipewatchignore"
+
+
+# ─────────────────────────────────────────────────────────────────
 # SCANNER ENGINE
 # ─────────────────────────────────────────────────────────────────
 
 class PipeWatchScanner:
     def __init__(self, on_log=None, on_finding=None, on_progress=None):
-        self.on_log      = on_log      or (lambda m, l: None)
-        self.on_finding  = on_finding  or (lambda f: None)
-        self.on_progress = on_progress or (lambda v, m: None)
-        self.findings    = []
+        self.on_log        = on_log      or (lambda m, l: None)
+        self.on_finding    = on_finding  or (lambda f: None)
+        self.on_progress   = on_progress or (lambda v, m: None)
+        self.findings      = []
         self.files_scanned = 0
-        self._stop       = False
+        self._stop         = False
+        self._ignore_pats  = []       # from .pipewatchignore
+        self._ci_files     = {}       # path → content, for multi-file correlation
+        self._suppressed   = 0        # FP suppression counter
+        self._downgraded   = 0        # severity downgrade counter
 
-    def stop(self):     self._stop = True
-    def _log(self, m, l="INFO"): self.on_log(m, l)
+    def stop(self):
+        self._stop = True
+
+    def _log(self, m, l="INFO"):
+        self.on_log(m, l)
+
     def _add(self, f):
         self.findings.append(f)
         self.on_finding(f)
+
+    # ─────────────────────────────────────────────
+    # MAIN SCAN ENTRY POINT
+    # ─────────────────────────────────────────────
 
     def scan(self, directory):
         self._log(f"PIPEWATCH {VERSION}  —  Scan initialized", "SUCCESS")
         self._log(f"Target: {directory}", "INFO")
         self._log("─" * 54, "INFO")
 
+        # Load .pipewatchignore if present
+        self._load_ignorefile(directory)
+
         files = self._collect(directory)
         self._log(f"Discovered {len(files)} candidate files", "INFO")
         self._log("─" * 54, "INFO")
 
+        # Pass 1: collect all CI file content for cross-file correlation
+        for fp in files:
+            rel = os.path.relpath(fp, directory)
+            rl  = rel.replace("\\", "/").lower()
+            if any(p in rl for p in [".github/workflows", ".gitlab-ci", ".circleci",
+                                      "jenkinsfile", ".travis", "azure-pipelines",
+                                      ".drone", "bitbucket-pipelines"]):
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                        self._ci_files[rel] = fh.read()
+                except Exception:
+                    pass
+
+        # Pass 2: full scan
         for i, fp in enumerate(files):
-            if self._stop: break
+            if self._stop:
+                break
             self.files_scanned = i + 1
             rel = os.path.relpath(fp, directory)
-            self.on_progress(int((i+1)/max(len(files),1)*84), f"Analyzing: {rel}")
+            self.on_progress(
+                int((i + 1) / max(len(files), 1) * 84),
+                f"Analyzing: {rel}"
+            )
             self._scan_file(fp, directory)
             time.sleep(0.006)
 
         self.on_progress(86, "File scan complete — post-processing...")
+
+        # Cross-file correlation pass for ungated publishes
+        self._correlate_ungated_publishes()
+
+        if self._suppressed:
+            self._log(f"[FP Filter]  Suppressed {self._suppressed} false-positive matches", "INFO")
+        if self._downgraded:
+            self._log(f"[FP Filter]  Downgraded {self._downgraded} findings in test/example paths", "INFO")
+
         return self.findings
+
+    # ─────────────────────────────────────────────
+    # IGNORE FILE
+    # ─────────────────────────────────────────────
+
+    def _load_ignorefile(self, directory):
+        path = os.path.join(directory, IGNOREFILE)
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    self._ignore_pats.append(line)
+            self._log(f"[Ignore]  Loaded {len(self._ignore_pats)} patterns from {IGNOREFILE}", "INFO")
+        except Exception:
+            pass
+
+    def _is_ignored(self, rel):
+        rl = rel.replace("\\", "/")
+        for pat in self._ignore_pats:
+            if pat.endswith("/"):
+                if rl.startswith(pat) or f"/{pat}" in rl:
+                    return True
+            elif "*" in pat:
+                import fnmatch
+                if fnmatch.fnmatch(os.path.basename(rl), pat):
+                    return True
+            else:
+                if pat in rl:
+                    return True
+        return False
+
+    # ─────────────────────────────────────────────
+    # FILE COLLECTION
+    # ─────────────────────────────────────────────
 
     def _collect(self, directory):
         out = []
@@ -369,75 +517,290 @@ class PipeWatchScanner:
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
             for fname in files:
                 ext = os.path.splitext(fname)[1].lower()
-                if (fname in SCAN_NAMES or ext in SCAN_EXTS or ext in BINARY_EXTS):
+                if fname in SCAN_NAMES or ext in SCAN_EXTS or ext in BINARY_EXTS:
                     out.append(os.path.join(root, fname))
         return out
+
+    # ─────────────────────────────────────────────
+    # PATH CLASSIFICATION HELPERS
+    # ─────────────────────────────────────────────
+
+    def _is_test_path(self, rel):
+        rl = rel.replace("\\", "/").lower()
+        return any(ind in rl for ind in TEST_PATH_INDICATORS)
+
+    def _is_example_file(self, name):
+        return name.lower() in EXAMPLE_FILE_NAMES
+
+    def _path_severity(self, severity, rel, name):
+        """Downgrade severity one level for test/example paths."""
+        order = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+        if self._is_test_path(rel) or self._is_example_file(name):
+            idx = order.index(severity) if severity in order else 4
+            new_sev = order[min(idx + 1, len(order) - 1)]
+            if new_sev != severity:
+                self._downgraded += 1
+            return new_sev
+        return severity
+
+    # ─────────────────────────────────────────────
+    # PER-FILE SCAN DISPATCHER
+    # ─────────────────────────────────────────────
 
     def _scan_file(self, fp, base):
         rel  = os.path.relpath(fp, base)
         ext  = os.path.splitext(fp)[1].lower()
         name = os.path.basename(fp).lower()
 
-        # ── BINARY / ENTROPY ──
+        if self._is_ignored(rel):
+            self._log(f"  [IGNORE] {rel}", "INFO")
+            return
+
+        # Binary entropy check
         if ext in BINARY_EXTS:
             self._check_binary(rel, fp, ext)
             return
 
-        # ── TEXT SCAN ──
         try:
             with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
                 content = fh.read()
         except Exception:
             return
 
-        lines   = content.splitlines()
-        rl      = rel.replace("\\", "/").lower()
-        is_ci   = any(p in rl for p in [".github/workflows",".gitlab-ci",".circleci",
-                                         "jenkinsfile",".travis","azure-pipelines",
-                                         ".drone","bitbucket-pipelines"])
-        is_pkg  = name == "package.json"
-        is_py   = name in {"setup.py","setup.cfg","pyproject.toml"}
+        lines = content.splitlines()
+        rl    = rel.replace("\\", "/").lower()
+
+        is_ci  = any(p in rl for p in [
+            ".github/workflows", ".gitlab-ci", ".circleci", "jenkinsfile",
+            ".travis", "azure-pipelines", ".drone", "bitbucket-pipelines"
+        ])
+        is_pkg = name == "package.json"
+        is_py  = name in {"setup.py", "setup.cfg", "pyproject.toml"}
 
         self._log(f"  → {rel}", "SCAN")
-        self._match(rel, lines, SECRET_PATTERNS,       "Secrets")
-        self._match(rel, lines, SUSPICIOUS_CMD_PATTERNS,"Suspicious Commands")
+
+        self._match(rel, name, lines, SECRET_PATTERNS,        "Secrets")
+        self._match(rel, name, lines, SUSPICIOUS_CMD_PATTERNS,"Suspicious Commands")
 
         if is_ci:
-            self._match(rel, lines, UNGATED_PUBLISH_PATTERNS, "Ungated Publish")
-            self._match(rel, lines, PERMISSION_PATTERNS,       "Excessive Permissions")
-            self._match(rel, lines, SUPPLY_CHAIN_PATTERNS,     "Supply Chain")
-            self._ungated_context(rel, content)
+            self._match(rel, name, lines, PERMISSION_PATTERNS,   "Excessive Permissions")
+            self._match(rel, name, lines, SUPPLY_CHAIN_PATTERNS,  "Supply Chain")
+            # Ungated publish is handled by cross-file correlation — skip inline
 
         if is_pkg or is_py:
-            self._match(rel, lines, INSTALL_HOOK_PATTERNS, "Install Hooks")
+            self._match(rel, name, lines, INSTALL_HOOK_PATTERNS, "Install Hooks")
 
         if not is_ci:
-            self._match(rel, lines, UNGATED_PUBLISH_PATTERNS, "Ungated Publish")
+            self._match(rel, name, lines, UNGATED_PUBLISH_PATTERNS, "Ungated Publish")
             if not is_pkg and not is_py:
-                self._match(rel, lines, INSTALL_HOOK_PATTERNS, "Install Hooks")
+                self._match(rel, name, lines, INSTALL_HOOK_PATTERNS, "Install Hooks")
 
-    def _match(self, rel, lines, patterns, category):
+    # ─────────────────────────────────────────────
+    # CORE MATCH ENGINE  (with FP suppression)
+    # ─────────────────────────────────────────────
+
+    def _match(self, rel, name, lines, patterns, category):
         seen = set()
         for pattern, desc, severity in patterns:
             for i, line in enumerate(lines, 1):
                 try:
-                    if re.search(pattern, line, re.IGNORECASE):
-                        key = (rel, desc, i)
-                        if key in seen: continue
-                        seen.add(key)
-                        snippet = self._redact(line.strip()[:130], severity, category)
-                        self._log(f"    [{severity[:4]}] {desc} @ line {i}", severity)
-                        self._add({"file_path": rel, "line_number": i,
-                                   "category": category, "finding_type": desc,
-                                   "severity": severity, "snippet": snippet})
+                    if not re.search(pattern, line, re.IGNORECASE):
+                        continue
+
+                    key = (rel, desc, i)
+                    if key in seen:
+                        continue
+
+                    # ── FALSE POSITIVE FILTERS ──
+                    ctx = self._context(lines, i, window=4)
+                    fp_reason = self._fp_check(
+                        line, ctx, category, desc, rel, name, lines, i)
+                    if fp_reason:
+                        self._suppressed += 1
+                        self._log(f"    [SKIP] {desc} @ {i} — {fp_reason}", "INFO")
+                        continue
+
+                    seen.add(key)
+
+                    # Downgrade severity for test/example paths
+                    eff_sev = self._path_severity(severity, rel, name)
+
+                    snippet = self._redact(line.strip()[:130], eff_sev, category)
+                    suffix  = "  [test path — downgraded]" if eff_sev != severity else ""
+                    self._log(f"    [{eff_sev[:4]}] {desc} @ line {i}{suffix}", eff_sev)
+                    self._add({
+                        "file_path":    rel,
+                        "line_number":  i,
+                        "category":     category,
+                        "finding_type": desc,
+                        "severity":     eff_sev,
+                        "snippet":      snippet,
+                    })
+
                 except re.error:
                     pass
 
+    def _context(self, lines, lineno, window=4):
+        """Return window lines above and below as a single string."""
+        start = max(0, lineno - 1 - window)
+        end   = min(len(lines), lineno - 1 + window + 1)
+        return "\n".join(lines[start:end])
+
+    # ─────────────────────────────────────────────
+    # FALSE-POSITIVE DECISION ENGINE
+    # ─────────────────────────────────────────────
+
+    def _fp_check(self, line, ctx, category, desc, rel, name, lines, lineno):
+        """
+        Returns a reason string if this match is a false positive, else None.
+        Checks are ordered cheapest-first.
+        """
+        stripped = line.strip()
+
+        # 1. Pure comment lines
+        if self._is_comment(stripped):
+            return "commented-out line"
+
+        # 2. Secret-specific checks
+        if category == "Secrets":
+            return self._fp_secret(line, ctx, rel, name)
+
+        # 3. Suspicious command — context-aware suppression
+        if category == "Suspicious Commands":
+            return self._fp_command(line, ctx, stripped, desc)
+
+        # 4. Install hook — only flag if value contains actual execution
+        if category == "Install Hooks":
+            return self._fp_install_hook(line, desc)
+
+        return None
+
+    def _is_comment(self, stripped):
+        """True if line is purely a comment in common languages."""
+        return bool(re.match(
+            r"^(#|//|\*|<!--|--\s|;|'|rem\s)",
+            stripped, re.IGNORECASE
+        ))
+
+    def _fp_secret(self, line, ctx, rel, name):
+        """False-positive checks specific to secret patterns."""
+
+        # 1. Value is sourced from environment — not hardcoded
+        for ep in ENV_SOURCE_PATTERNS:
+            if re.search(ep, line, re.IGNORECASE) or re.search(ep, ctx, re.IGNORECASE):
+                return "value sourced from environment variable"
+
+        # 2. Extract the value portion and check it
+        value = self._extract_value(line)
+        if value:
+            # Placeholder / template value
+            if value.lower() in PLACEHOLDER_VALUES:
+                return f"placeholder value: '{value}'"
+            if re.match(
+                r"^(your[_-]|my[_-]|example[_-]|test[_-]|dummy[_-]|fake[_-]|"
+                r"sample[_-]|insert[_-]|enter[_-]|<|>|\[|\]|xxx|yyy|zzz)",
+                value, re.IGNORECASE
+            ):
+                return f"template placeholder value"
+
+            # Low entropy value — not a real secret (real secrets are random)
+            if len(value) >= 8:
+                ent = shannon_entropy(value.encode())
+                if ent < 2.8:
+                    return f"value entropy too low ({ent:.1f} bits) — likely not a real secret"
+
+        # 3. Example/template file — keep but downgrade (handled in path_severity)
+        # Don't suppress, just let it through at lower severity.
+
+        # 4. Doc / markdown context
+        rl = rel.replace("\\", "/").lower()
+        if any(rl.endswith(ext) for ext in [".md", ".rst", ".txt", ".adoc"]):
+            return "documentation file"
+
+        # 5. Inline test assertion or mock
+        if re.search(
+            r"(assert|expect|should|mock|stub|fake|fixture|test_data|sample_data)",
+            ctx, re.IGNORECASE
+        ):
+            if self._is_test_path(rel):
+                return "test assertion / mock data in test path"
+
+        return None
+
+    def _extract_value(self, line):
+        """
+        Try to pull the actual value from an assignment like:
+          KEY = "value"  or  KEY: value  or  KEY=value
+        Returns the value string, or None if not extractable.
+        """
+        m = re.search(
+            r"""[=:]\s*['\"]?([A-Za-z0-9_/+\-\.@~!$%^&*()]{6,})['\"]?\s*$""",
+            line.strip()
+        )
+        return m.group(1).strip("'\"") if m else None
+
+    def _fp_command(self, line, ctx, stripped, desc):
+        """Context-aware suppression for suspicious command patterns."""
+
+        # base64 --decode is only suspicious with network/exec in same context block
+        if "base64" in desc.lower() or "base64" in line.lower():
+            has_danger = any(
+                re.search(p, ctx, re.IGNORECASE) for p in BASE64_DANGER_CONTEXT
+            )
+            if not has_danger:
+                return "base64 decode without surrounding network/exec context"
+
+        # chmod +x — only flag dangerous targets, not standard build scripts
+        if "chmod" in desc.lower() or "chmod" in line.lower():
+            has_dangerous_target = any(
+                re.search(p, line, re.IGNORECASE) for p in CHMOD_DANGEROUS_TARGETS
+            )
+            if not has_dangerous_target:
+                return "chmod +x on standard build artifact (not a dangerous path)"
+
+        # echo / printf piped to base64 — encoding outbound, not decoding payload
+        if re.search(r"echo\s+.*\|\s*base64", line, re.IGNORECASE):
+            return "base64 encoding (outbound data), not decoding"
+
+        # git config identity in CI is often required for commit steps
+        if "git config" in line.lower() and "user." in line.lower():
+            # Only flag if not a standard CI bot config
+            if re.search(r"(github-actions|ci-bot|noreply\.github\.com)", line, re.IGNORECASE):
+                return "standard GitHub Actions bot identity config"
+
+        return None
+
+    def _fp_install_hook(self, line, desc):
+        """Only flag install hooks that actually run something substantive."""
+        # "prepare": "husky install" and similar are benign standard patterns
+        benign_hooks = [
+            r'"prepare"\s*:\s*"husky(\s+install)?"',
+            r'"prepare"\s*:\s*"is-ci\s+\|\|',
+            r'"prepare"\s*:\s*"npm\s+run\s+build"',
+            r'"postinstall"\s*:\s*"patch-package"',
+            r'"postinstall"\s*:\s*"node\s+\.',
+            r'"preinstall"\s*:\s*"npx\s+only-allow',
+        ]
+        for bp in benign_hooks:
+            if re.search(bp, line, re.IGNORECASE):
+                return f"known-benign install hook pattern"
+        return None
+
+    # ─────────────────────────────────────────────
+    # REDACTION
+    # ─────────────────────────────────────────────
+
     def _redact(self, text, severity, category):
-        if severity in ("CRITICAL","HIGH") and category == "Secrets":
-            text = re.sub(r"([=:\s]['\"]?)([A-Za-z0-9_/+\-]{12,})(['\"]?)",
-                          r"\1[REDACTED]\3", text)
+        if severity in ("CRITICAL", "HIGH") and category == "Secrets":
+            text = re.sub(
+                r"([=:\s]['\"]?)([A-Za-z0-9_/+\-]{12,})(['\"]?)",
+                r"\1[REDACTED]\3", text
+            )
         return text
+
+    # ─────────────────────────────────────────────
+    # BINARY / ENTROPY CHECK
+    # ─────────────────────────────────────────────
 
     def _check_binary(self, rel, fp, ext):
         try:
@@ -448,34 +811,93 @@ class PipeWatchScanner:
         except Exception:
             return
 
-        rl = rel.replace("\\", "/").lower()
-        in_ci = any(p in rl for p in [".github","workflow","ci/","scripts/","bin/","hooks/"])
-        high_entropy = entropy >= ENTROPY_THRESHOLD
+        rl       = rel.replace("\\", "/").lower()
+        in_ci    = any(p in rl for p in [
+            ".github", "workflow", "ci/", "scripts/", "bin/", "hooks/"])
+        high_ent = entropy >= ENTROPY_THRESHOLD
 
-        if in_ci or high_entropy:
-            sev  = "CRITICAL" if (in_ci and high_entropy) else ("HIGH" if in_ci else "MEDIUM")
+        # Skip known-compressed formats — they legitimately have high entropy
+        always_high = {".zip", ".gz", ".tar", ".7z", ".rar", ".br", ".zst"}
+        if ext in always_high:
+            return
+
+        if in_ci or high_ent:
+            sev  = "CRITICAL" if (in_ci and high_ent) else ("HIGH" if in_ci else "MEDIUM")
             note = []
-            if in_ci:         note.append("binary in CI path")
-            if high_entropy:  note.append(f"entropy={entropy:.2f} bits — likely payload/encrypted")
+            if in_ci:    note.append("binary in CI path")
+            if high_ent: note.append(f"entropy={entropy:.2f} bits — potential payload")
             desc  = f"Suspicious binary ({ext}): {', '.join(note)}"
             snip  = f"{rel} | {size:,} bytes | entropy {entropy:.2f}/8.0 bits"
             self._log(f"    [{sev}] {desc}", sev)
-            self._add({"file_path": rel, "line_number": 0,
-                       "category": "Steganography", "finding_type": desc,
-                       "severity": sev, "snippet": snip})
+            self._add({
+                "file_path":    rel,
+                "line_number":  0,
+                "category":     "Steganography",
+                "finding_type": desc,
+                "severity":     sev,
+                "snippet":      snip,
+            })
 
-    def _ungated_context(self, rel, content):
-        lines = content.splitlines()
-        has_pub = any(re.search(r"(?i)(npm\s+publish|twine\s+upload|cargo\s+publish|gem\s+push)", l) for l in lines)
-        has_env = any(re.search(r"(?i)^\s*environment:", l) for l in lines)
-        has_br  = any(re.search(r"(?i)(github\.ref.*main|branch.*==.*main|if:.*main)", l) for l in lines)
-        if has_pub and not has_env and not has_br:
-            self._log("    [HIGH] Ungated publish — no environment gate or branch guard", "HIGH")
-            self._add({"file_path": rel, "line_number": 0,
-                       "category": "Ungated Publish",
-                       "finding_type": "Publish Without Environment Protection Gate",
-                       "severity": "HIGH",
-                       "snippet": "No 'environment:' block or branch guard on publish step"})
+    # ─────────────────────────────────────────────
+    # CROSS-FILE CI CORRELATION
+    # ─────────────────────────────────────────────
+
+    def _correlate_ungated_publishes(self):
+        """
+        Look across ALL CI files together.
+        Only flag ungated publish if no CI file in the repo has an environment
+        gate or branch protection covering publish steps.
+        """
+        if not self._ci_files:
+            return
+
+        publish_files = []   # CI files that contain publish commands
+        gated_files   = []   # CI files that have environment gates
+        branch_files  = []   # CI files that have branch guards
+
+        for rel, content in self._ci_files.items():
+            lines = content.splitlines()
+            has_pub = any(
+                re.search(r"(?i)(npm\s+publish|twine\s+upload|cargo\s+publish|"
+                          r"gem\s+push|docker\s+push|mvn\s+deploy)", l)
+                for l in lines
+            )
+            has_env = any(
+                re.search(r"(?i)^\s*environment\s*:", l) for l in lines)
+            has_br  = any(
+                re.search(r"(?i)(github\.ref\s*==.*main|refs/heads/main|"
+                          r"branches:\s*\[.*main|if:.*startsWith.*refs/tags)", l)
+                for l in lines
+            )
+
+            if has_pub:
+                publish_files.append(rel)
+            if has_env:
+                gated_files.append(rel)
+            if has_br:
+                branch_files.append(rel)
+
+        if not publish_files:
+            return
+
+        # A gate in ANY CI file covers the repo-level risk
+        repo_has_gate   = bool(gated_files)
+        repo_has_branch = bool(branch_files)
+
+        if not repo_has_gate and not repo_has_branch:
+            for rel in publish_files:
+                self._log(
+                    f"    [HIGH] {rel}: publish step with no environment gate "
+                    f"across any CI file", "HIGH")
+                self._add({
+                    "file_path":    rel,
+                    "line_number":  0,
+                    "category":     "Ungated Publish",
+                    "finding_type": "Publish Without Environment Protection Gate",
+                    "severity":     "HIGH",
+                    "snippet":      "No 'environment:' block or branch guard found "
+                                    "in any workflow file",
+                })
 
 # ─────────────────────────────────────────────────────────────────
 # AI TRIAGE
@@ -1608,6 +2030,7 @@ class PipeWatchApp(ctk.CTk):
             ("Author",    "Randy — Founder, 28+ years federal cybersecurity"),
             ("License",   "MIT License — Attribution required (NEATLABS / Security 360, LLC)"),
             ("GitHub",    "github.com/neatlabs-ai/pipewatch"),
+            ("Ignore",    "Add .pipewatchignore to any repo to suppress known FPs"),
             ("Database",  DB_PATH),
         ]
         for label, val in info_lines:

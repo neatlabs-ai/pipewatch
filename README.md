@@ -97,7 +97,44 @@ Paste an OpenAI API key in the Credentials section. Uses `gpt-4.1-nano`. Works o
 
 ---
 
-## Background
+## False-Positive Suppression
+
+PIPEWATCH v3.0 ships with a multi-layer false-positive filter that runs before any finding is recorded:
+
+| Filter | What It Catches |
+|---|---|
+| **Comment detection** | Skips lines starting with `#`, `//`, `*`, `<!--` |
+| **Env-var sourcing** | Suppresses `API_KEY = os.getenv("KEY")` — not hardcoded |
+| **Placeholder values** | Skips `your_key_here`, `changeme`, `<token>`, `xxx...` and 40+ variants |
+| **Value entropy check** | Real secrets are random — entropy < 2.8 bits = template value |
+| **Context window** | Looks 4 lines above/below before flagging |
+| **Test path downgrade** | `tests/`, `spec/`, `fixtures/`, `__tests__/` get severity lowered one level |
+| **Example file downgrade** | `.env.example`, `.env.sample` etc. get severity lowered |
+| **base64 context** | Only flags `base64 --decode` when network/exec commands are nearby |
+| **chmod context** | Only flags `chmod +x` on suspicious paths (`/tmp/`, `/dev/shm/`) |
+| **Known-benign hooks** | `"prepare": "husky install"`, `patch-package` etc. are skipped |
+| **Cross-file CI correlation** | Ungated publish only fires if NO workflow file in the repo has a gate |
+| **Compressed binary exemption** | `.zip`, `.gz`, `.tar` are never flagged for high entropy |
+
+### .pipewatchignore
+
+Create a `.pipewatchignore` file in your repo root to suppress known false positives:
+
+```
+# Suppress entire directories
+vendor/
+third_party/
+legacy/
+
+# Suppress specific files
+config/old_keys.yml
+docs/examples/
+
+# Wildcard patterns
+*.example
+*_test.py
+```
+
 
 This tool was built in response to the **March–April 2026 supply chain cascade**:
 
