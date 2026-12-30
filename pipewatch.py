@@ -2,7 +2,7 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
 ║  PIPEWATCH v3.0 — CI/CD Supply Chain Auditor                  ║
-║  NEATLABS | Security 360, LLC (SDVOSB)                        ║
+║  NEATLABS | Security 360, LLC (VOSB)                          ║
 ║  MIT License — github.com/neatlabs-ai/pipewatch                ║
 ╚══════════════════════════════════════════════════════════════════╝
   New in v2.0:
@@ -1119,7 +1119,7 @@ def build_html(scan_id, target, findings, ai_brief, files_scanned):
     <tbody>{rows}</tbody>
   </table>
 </div>
-<div class="footer">PIPEWATCH {VERSION}  ·  NEATLABS / Security 360, LLC (SDVOSB)  ·  MIT License  ·  github.com/neatlabs-ai/pipewatch<br>Confidential — authorized security personnel only.</div>
+<div class="footer">PIPEWATCH {VERSION}  ·  NEATLABS / Security 360, LLC (VOSB)  ·  MIT License  ·  github.com/neatlabs-ai/pipewatch<br>Confidential — authorized security personnel only.</div>
 </body></html>"""
 
 # ─────────────────────────────────────────────────────────────────
@@ -2026,7 +2026,7 @@ class PipeWatchApp(ctk.CTk):
 
         info_lines = [
             ("Product",   "PIPEWATCH v3.0 — CI/CD Supply Chain Auditor"),
-            ("Company",   "NEATLABS  ·  Security 360, LLC (SDVOSB)"),
+            ("Company",   "NEATLABS  ·  Security 360, LLC (VOSB)"),
             ("Author",    "Randy — Founder, 28+ years federal cybersecurity"),
             ("License",   "MIT License — Attribution required (NEATLABS / Security 360, LLC)"),
             ("GitHub",    "github.com/neatlabs-ai/pipewatch"),

@@ -5,7 +5,7 @@ color 0A
 echo.
 echo  ╔══════════════════════════════════════════════════════════════╗
 echo  ║   PIPEWATCH v3.0  —  CI/CD Supply Chain Auditor            ║
-echo  ║   NEATLABS  ·  Security 360, LLC  (SDVOSB)                 ║
+echo  ║   NEATLABS  ·  Security 360, LLC  (VOSB)                   ║
 echo  ║   MIT License  ·  github.com/neatlabs-ai/pipewatch         ║
 echo  ╚══════════════════════════════════════════════════════════════╝
 echo.
