@@ -208,7 +208,7 @@ Areas where contributions are especially useful:
 ## Author
 
 **Randy** — Founder, Security 360, LLC DBA NEATLABS
-Service-Disabled Veteran-Owned Small Business (SDVOSB)
+Veteran-Owned Small Business (VOSB)
 vCISO · CMMC Consultant · 28+ years federal cybersecurity
 
 → [neatlabs.ai](https://neatlabs.ai) · [github.com/neatlabs-ai](https://github.com/neatlabs-ai)
